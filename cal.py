@@ -9,8 +9,18 @@ import pytz
 import logging
 import random
 import math
+import json
+import time
+import re
+import unicodedata
 from dateutil.rrule import rrulestr
 from icalendar import Calendar
+
+# Evita UnicodeEncodeError al imprimir caracteres raros en algunas terminales
+try:
+    sys.stdout.reconfigure(errors="replace")
+except Exception:
+    pass
 
 # ------------------------------------------------------------
 # Configuración base
@@ -53,6 +63,167 @@ def get_month_range(year, month, tz):
     else:
         end = tz.localize(dt.datetime(year, month + 1, 1))
     return start, end
+
+# ------------------------------------------------------------
+# Utilidades robustas: JSON, caché, texto seguro
+# ------------------------------------------------------------
+
+CACHE_DIR = os.path.expanduser("~/.cache/calpy")
+FINANCIAL_CACHE_PATH = os.path.join(CACHE_DIR, "financial_cache.json")
+
+# Puedes subirlo si ejecutas el script muchas veces al día
+FINANCIAL_CACHE_TTL_SECONDS = 15 * 60  # 15 minutos
+
+ANSI_ESCAPE_RE = re.compile(
+    r"""
+    \x1B
+    (?:
+        [@-Z\\-_]
+        |
+        \[
+        [0-?]*
+        [ -/]*
+        [@-~]
+    )
+    """,
+    re.VERBOSE
+)
+
+
+def safe_float(value):
+    try:
+        if value is None:
+            return None
+        return float(value)
+    except Exception:
+        return None
+
+
+def fetch_json(url, params=None, timeout=10, headers=None):
+    """
+    GET JSON con User-Agent y errores claros.
+    """
+    default_headers = {
+        "User-Agent": "calpy/1.0 (+local-script)"
+    }
+    if headers:
+        default_headers.update(headers)
+
+    r = requests.get(url, params=params, timeout=timeout, headers=default_headers)
+
+    # Manejo explícito de rate-limit
+    if r.status_code == 429:
+        raise RuntimeError(f"Rate limit HTTP 429 en {url}")
+
+    r.raise_for_status()
+    return r.json()
+
+
+def load_json_cache(path, ttl_seconds=None):
+    """
+    Carga caché JSON. Si ttl_seconds es None, permite caché stale.
+    """
+    try:
+        if not os.path.exists(path):
+            return None
+
+        with open(path, "r", encoding="utf-8") as f:
+            payload = json.load(f)
+
+        timestamp = payload.get("_timestamp")
+        data = payload.get("data")
+
+        if not data:
+            return None
+
+        if ttl_seconds is not None:
+            if not timestamp or time.time() - timestamp > ttl_seconds:
+                return None
+
+        return data
+    except Exception as e:
+        logging.error(f"Error leyendo caché {path}: {e}")
+        return None
+
+
+def save_json_cache(path, data):
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        payload = {
+            "_timestamp": time.time(),
+            "data": data
+        }
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        logging.error(f"Error guardando caché {path}: {e}")
+
+
+def read_text_file_safely(path):
+    """
+    Lee archivos TXT tolerando BOM, UTF-8 malo, Windows-1252 y Latin-1.
+    Nunca lanza UnicodeDecodeError.
+    """
+    with open(path, "rb") as f:
+        raw = f.read()
+
+    encodings = ["utf-8-sig", "utf-8", "cp1252", "latin-1"]
+
+    for enc in encodings:
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+
+    return raw.decode("utf-8", errors="replace")
+
+
+def sanitize_text_for_terminal(text, max_len=None):
+    """
+    Limpia texto para mostrar en terminal:
+    - elimina escapes ANSI inyectados
+    - elimina caracteres de control, surrogates, bidi invisibles, null bytes, etc.
+    - normaliza Unicode
+    - asegura compatibilidad con el encoding de stdout
+    """
+    if text is None:
+        return ""
+
+    text = str(text)
+    text = text.replace("\ufeff", "")  # BOM
+    text = ANSI_ESCAPE_RE.sub("", text)
+    text = unicodedata.normalize("NFC", text)
+
+    cleaned = []
+
+    for ch in text:
+        category = unicodedata.category(ch)
+
+        # Permitimos tab y saltos por si se reutiliza en otro contexto
+        if ch in ("\t", "\n", "\r"):
+            cleaned.append(ch)
+            continue
+
+        # Categorías Unicode que suelen romper o manipular terminal:
+        # Cc control, Cf format/bidi/ZWJ, Cs surrogate, Co private use, Cn unassigned
+        if category.startswith("C"):
+            continue
+
+        cleaned.append(ch)
+
+    text = "".join(cleaned)
+
+    # Compactar espacios raros
+    text = re.sub(r"[ \t]+", " ", text).strip()
+
+    if max_len and len(text) > max_len:
+        text = text[:max_len].rstrip() + "…"
+
+    # Forzar que sea imprimible por la terminal actual
+    encoding = sys.stdout.encoding or "utf-8"
+    text = text.encode(encoding, errors="replace").decode(encoding, errors="replace")
+
+    return text
 
 # ------------------------------------------------------------
 # Calendarios y eventos
@@ -259,70 +430,294 @@ def get_task_stats(tasks):
     }
 
 # ------------------------------------------------------------
-# Finanzas (mindicador.cl + CoinGecko)
+# Finanzas robustas: mindicador.cl + CoinGecko + fallbacks
 # ------------------------------------------------------------
-def fetch_financial_data():
-    data = {}
+
+def fetch_mindicador_data(data):
     try:
-        r = requests.get("https://mindicador.cl/api", timeout=10)
-        r.raise_for_status()
-        indicadores = r.json()
-        data['UF'] = indicadores.get('uf', {}).get('valor')
-        data['UTM'] = indicadores.get('utm', {}).get('valor')
-        data['USD'] = indicadores.get('dolar', {}).get('valor')
+        indicadores = fetch_json("https://mindicador.cl/api", timeout=10)
+        data["UF"] = safe_float(indicadores.get("uf", {}).get("valor"))
+        data["UTM"] = safe_float(indicadores.get("utm", {}).get("valor"))
+        data["USD"] = safe_float(indicadores.get("dolar", {}).get("valor"))
     except Exception as e:
         logging.error(f"Error mindicador.cl: {e}")
+
+
+def fetch_brl_to_clp(data):
     try:
-        r = requests.get(
+        rates = fetch_json("https://open.er-api.com/v6/latest/BRL", timeout=10)
+        if rates.get("result") == "success":
+            data["BRL"] = safe_float(rates.get("rates", {}).get("CLP"))
+    except Exception as e:
+        logging.error(f"Error ExchangeRate BRL: {e}")
+
+
+def fetch_usd_to_clp_fallback():
+    """
+    Fallback para obtener USD->CLP si mindicador.cl falla.
+    """
+    try:
+        rates = fetch_json("https://open.er-api.com/v6/latest/USD", timeout=10)
+        if rates.get("result") == "success":
+            return safe_float(rates.get("rates", {}).get("CLP"))
+    except Exception as e:
+        logging.error(f"Error ExchangeRate USD: {e}")
+    return None
+
+
+def fetch_crypto_coingecko(data):
+    """
+    Proveedor primario.
+    """
+    try:
+        crypto = fetch_json(
             "https://api.coingecko.com/api/v3/simple/price",
-            params={"ids": "bitcoin,bitcoin-cash", "vs_currencies": "clp"},
+            params={
+                "ids": "bitcoin,bitcoin-cash",
+                "vs_currencies": "clp"
+            },
             timeout=10
         )
-        r.raise_for_status()
-        crypto = r.json()
-        data['BTC'] = crypto.get('bitcoin', {}).get('clp')
-        data['BCH'] = crypto.get('bitcoin-cash', {}).get('clp')
+
+        btc = safe_float(crypto.get("bitcoin", {}).get("clp"))
+        bch = safe_float(crypto.get("bitcoin-cash", {}).get("clp"))
+
+        if btc:
+            data["BTC"] = btc
+        if bch:
+            data["BCH"] = bch
+
     except Exception as e:
         logging.error(f"Error CoinGecko: {e}")
+
+
+def fetch_coinbase_rate_to_clp(symbol):
+    """
+    Coinbase:
+    GET /v2/exchange-rates?currency=BCH
+
+    Devuelve cuántos CLP vale 1 unidad de la moneda base.
+    """
     try:
-        r = requests.get("https://open.er-api.com/v6/latest/BRL", timeout=10)
-        r.raise_for_status()
-        rates = r.json()
-        if rates.get('result') == 'success':
-            brl_to_clp = rates.get('rates', {}).get('CLP')
-            data['BRL'] = brl_to_clp
+        payload = fetch_json(
+            "https://api.coinbase.com/v2/exchange-rates",
+            params={"currency": symbol},
+            timeout=10
+        )
+
+        rates = payload.get("data", {}).get("rates", {})
+        return safe_float(rates.get("CLP"))
+
     except Exception as e:
-        logging.error(f"Error ExchangeRate: {e}")
+        logging.error(f"Error Coinbase {symbol}/CLP: {e}")
+        return None
+
+
+def fetch_binance_usdt(symbol):
+    """
+    Binance spot ticker.
+    symbol esperado: BTCUSDT, BCHUSDT, etc.
+    Devuelve precio en USDT.
+    """
+    try:
+        payload = fetch_json(
+            "https://api.binance.com/api/v3/ticker/price",
+            params={"symbol": symbol},
+            timeout=10
+        )
+        return safe_float(payload.get("price"))
+    except Exception as e:
+        logging.error(f"Error Binance {symbol}: {e}")
+        return None
+
+
+def fetch_kraken_usd(pair):
+    """
+    Kraken public ticker.
+    pair esperado: XBTUSD, BCHUSD, etc.
+    Devuelve último precio en USD.
+    """
+    try:
+        payload = fetch_json(
+            "https://api.kraken.com/0/public/Ticker",
+            params={"pair": pair},
+            timeout=10
+        )
+
+        result = payload.get("result", {})
+        if not result:
+            return None
+
+        # Kraken devuelve claves variables, tomamos la primera
+        first_key = next(iter(result))
+        ticker = result[first_key]
+
+        # Campo c = last trade closed [price, lot volume]
+        last_price = ticker.get("c", [None])[0]
+        return safe_float(last_price)
+
+    except Exception as e:
+        logging.error(f"Error Kraken {pair}: {e}")
+        return None
+
+
+def fill_crypto_fallbacks(data):
+    """
+    Completa BTC/BCH si CoinGecko falló o vino incompleto.
+    Orden:
+    1. Coinbase directo a CLP.
+    2. Kraken USD * USDCLP.
+    3. Binance USDT * USDCLP.
+    """
+
+    usd_to_clp = data.get("USD") or fetch_usd_to_clp_fallback()
+
+    crypto_map = {
+        "BTC": {
+            "coinbase": "BTC",
+            "kraken": "XBTUSD",
+            "binance": "BTCUSDT"
+        },
+        "BCH": {
+            "coinbase": "BCH",
+            "kraken": "BCHUSD",
+            "binance": "BCHUSDT"
+        }
+    }
+
+    for asset, providers in crypto_map.items():
+        if data.get(asset):
+            continue
+
+        # 1. Coinbase directo a CLP
+        price_clp = fetch_coinbase_rate_to_clp(providers["coinbase"])
+        if price_clp:
+            data[asset] = price_clp
+            continue
+
+        if not usd_to_clp:
+            continue
+
+        # 2. Kraken USD
+        price_usd = fetch_kraken_usd(providers["kraken"])
+        if price_usd:
+            data[asset] = price_usd * usd_to_clp
+            continue
+
+        # 3. Binance USDT, aproximado como USD
+        price_usdt = fetch_binance_usdt(providers["binance"])
+        if price_usdt:
+            data[asset] = price_usdt * usd_to_clp
+            continue
+
+
+def fetch_financial_data():
+    """
+    Versión robusta con caché y fallbacks.
+
+    Retorna:
+    {
+        'UF': ...,
+        'UTM': ...,
+        'USD': ...,
+        'BRL': ...,
+        'BTC': ...,
+        'BCH': ...
+    }
+    """
+
+    # 1. Si hay caché fresca, usarla directamente.
+    # Esto evita rate limits si ejecutas el script muchas veces.
+    cached_fresh = load_json_cache(
+        FINANCIAL_CACHE_PATH,
+        ttl_seconds=FINANCIAL_CACHE_TTL_SECONDS
+    )
+
+    if cached_fresh:
+        return cached_fresh
+
+    data = {}
+
+    # 2. Intentar datos frescos
+    fetch_mindicador_data(data)
+    fetch_brl_to_clp(data)
+    fetch_crypto_coingecko(data)
+    fill_crypto_fallbacks(data)
+
+    # 3. Si falta algo, completar con caché antigua si existe
+    cached_stale = load_json_cache(FINANCIAL_CACHE_PATH, ttl_seconds=None)
+
+    if cached_stale:
+        for key, value in cached_stale.items():
+            if data.get(key) is None and value is not None:
+                data[key] = value
+
+    # 4. Guardar si obtuvimos algo útil
+    if data:
+        save_json_cache(FINANCIAL_CACHE_PATH, data)
+
     return data
 
 # ------------------------------------------------------------
-# Cita del día
+# Cita del día robusta
 # ------------------------------------------------------------
+
 def get_random_quote(config):
     try:
         notes_dir = os.path.expanduser(config.get("notes", "directory"))
+
         if not os.path.exists(notes_dir):
             return None
-        exclude_files = {'todo.txt', 'todo.txt.bak'}
-        exclude_dirs = {'.backup', '.stfolder'}
+
+        exclude_files = {
+            "todo.txt",
+            "todo.txt.bak"
+        }
+
+        exclude_dirs = {
+            ".backup",
+            ".stfolder",
+            ".git",
+            "__pycache__"
+        }
+
         quotes = []
+
         for root, dirs, files in os.walk(notes_dir):
             dirs[:] = [d for d in dirs if d not in exclude_dirs]
+
             for file in files:
-                if file.endswith('.txt') and file not in exclude_files:
-                    file_path = os.path.join(root, file)
-                    try:
-                        with open(file_path, 'r', encoding='utf-8') as f:
-                            lines = f.readlines()
-                            for line in lines:
-                                line = line.strip()
-                                if line and not line.startswith('#'):
-                                    quotes.append(line)
-                    except:
-                        continue
+                if not file.lower().endswith(".txt"):
+                    continue
+
+                if file in exclude_files:
+                    continue
+
+                file_path = os.path.join(root, file)
+
+                try:
+                    content = read_text_file_safely(file_path)
+
+                    for raw_line in content.splitlines():
+                        line = sanitize_text_for_terminal(raw_line, max_len=500)
+
+                        if not line:
+                            continue
+
+                        if line.startswith("#"):
+                            continue
+
+                        quotes.append(line)
+
+                except Exception as e:
+                    logging.error(f"Error leyendo cita desde {file_path}: {e}")
+                    continue
+
         if quotes:
             return random.choice(quotes)
+
         return None
+
     except Exception as e:
         logging.error(f"Error citas: {e}")
         return None
@@ -536,6 +931,7 @@ def main():
     if config.getboolean("quotes", "enabled", fallback=True):
         quote = get_random_quote(config)
         if quote:
+            quote = sanitize_text_for_terminal(quote, max_len=500)
             print(f"\n{Colors.BOLD}💭 Cita del día:{Colors.RESET}")
             print(f"  {Colors.GRAY}{quote}{Colors.RESET}")
     print()
