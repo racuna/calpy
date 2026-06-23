@@ -9,21 +9,13 @@ import pytz
 import logging
 import random
 import math
-import json
-import time
 import re
-import unicodedata
+from urllib.parse import urlparse
 from dateutil.rrule import rrulestr
 from icalendar import Calendar
 
-# Evita UnicodeEncodeError al imprimir caracteres raros en algunas terminales
-try:
-    sys.stdout.reconfigure(errors="replace")
-except Exception:
-    pass
-
 # ------------------------------------------------------------
-# Configuración base
+# Configuracion base
 # ------------------------------------------------------------
 CONFIG_PATH = os.path.expanduser("~/.config/calpy/config.ini")
 logging.basicConfig(level=logging.ERROR)
@@ -39,6 +31,7 @@ class Colors:
     MAGENTA = '\033[95m'
     CYAN = '\033[96m'
     GRAY = '\033[90m'
+    ORANGE = '\033[38;5;208m'
 
 # ------------------------------------------------------------
 # Utilidades
@@ -46,15 +39,185 @@ class Colors:
 def load_config():
     config = configparser.ConfigParser(interpolation=None)
     if not os.path.exists(CONFIG_PATH):
-        print(f"Config no encontrado: {CONFIG_PATH}")
+        print("Config no encontrado: " + CONFIG_PATH)
         sys.exit(1)
     config.read(CONFIG_PATH)
     return config
 
+def validate_calendar_url(url):
+    """
+    Valida que la URL del calendario tenga el formato correcto.
+    Retorna (es_valida, mensaje_error)
+    """
+    # 1. Verificar que sea una URL valida
+    parsed = urlparse(url.strip())
+    if not parsed.scheme or not parsed.netloc:
+        return False, "URL malformada: no es una URL valida"
+
+    # 2. Verificar que use HTTPS (seguridad)
+    if parsed.scheme != 'https':
+        return False, "URL insegura: debe usar HTTPS, no " + parsed.scheme
+
+    # 3. Verificar que termine en .ics o sea un endpoint conocido de calendario
+    path = parsed.path.lower()
+    known_calendar_hosts = [
+        'calendar.google.com',
+        'outlook.office365.com',
+        'outlook.live.com',
+        'calendar.zoho.com',
+        'calendar.yahoo.com',
+        'icloud.com',
+        'caldav',
+    ]
+
+    is_known_host = any(host in parsed.netloc.lower() for host in known_calendar_hosts)
+    has_ics_extension = path.endswith('.ics')
+
+    if not has_ics_extension and not is_known_host:
+        msg = (
+            "URL no reconocida como calendario ICS. "
+            "Debe terminar en .ics o ser de un proveedor conocido "
+            "(Google Calendar, Outlook, Zoho, etc.)"
+        )
+        return False, msg
+
+    # 4. Validaciones especificas por proveedor
+    if 'calendar.google.com' in parsed.netloc.lower():
+        if '/ical/' not in path and '/public/' not in path and '/private-' not in path:
+            msg = (
+                "URL de Google Calendar no parece ser un link de exportacion ICS. "
+                "Asegurate de obtener el link desde 'Configuracion del calendario' -> "
+                "'Integrar calendario' -> 'URL publica en formato iCal'"
+            )
+            return False, msg
+
+    if 'outlook.office365.com' in parsed.netloc.lower() or 'outlook.live.com' in parsed.netloc.lower():
+        if '/calendar.ics' not in path and '/owa/calendar/' not in path:
+            msg = (
+                "URL de Outlook no parece ser un link de exportacion ICS. "
+                "Asegurate de obtener el link desde 'Compartir' -> "
+                "'Publicar este calendario' -> 'Enlaces ICS'"
+            )
+            return False, msg
+
+    if 'calendar.zoho.com' in parsed.netloc.lower():
+        if '/ical/' not in path:
+            msg = (
+                "URL de Zoho Calendar no parece ser un link de exportacion ICS. "
+                "Asegurate de obtener el link desde 'Configuracion' -> "
+                "'Exportar calendario' -> 'Formato iCal'"
+            )
+            return False, msg
+
+    return True, None
+
 def fetch_ics(url):
-    r = requests.get(url, timeout=10)
-    r.raise_for_status()
-    return Calendar.from_ical(r.text)
+    """
+    Descarga y valida el contenido ICS de una URL.
+    Retorna (Calendar_obj, error_msg)
+    """
+    try:
+        # Intentar conexion
+        r = requests.get(url, timeout=15)
+        r.raise_for_status()
+    except requests.exceptions.Timeout:
+        msg = (
+            "Tiempo de espera agotado (15s). "
+            "El servidor no respondio. Verifica tu conexion a internet "
+            "o que el calendario siga disponible."
+        )
+        return None, msg
+    except requests.exceptions.ConnectionError:
+        msg = (
+            "Error de conexion. No se pudo conectar al servidor. "
+            "Verifica tu conexion a internet o que el dominio sea correcto."
+        )
+        return None, msg
+    except requests.exceptions.HTTPError as e:
+        status = e.response.status_code
+        if status == 401:
+            msg = (
+                "Error 401 - No autorizado. El calendario requiere autenticacion "
+                "o el link ha expirado. Vuelve a generar el link de compartir desde "
+                "la configuracion del calendario."
+            )
+        elif status == 403:
+            msg = (
+                "Error 403 - Prohibido. No tienes permiso para acceder a este calendario "
+                "o el link de compartir ha sido revocado. Genera un nuevo link ICS."
+            )
+        elif status == 404:
+            msg = (
+                "Error 404 - No encontrado. El calendario no existe o fue eliminado. "
+                "Verifica que la URL sea correcta o que el calendario siga activo."
+            )
+        elif status == 410:
+            msg = (
+                "Error 410 - Eliminado permanentemente. Este calendario fue eliminado "
+                "y ya no esta disponible. Elimina esta URL de tu config.ini."
+            )
+        elif status >= 500:
+            msg = (
+                "Error " + str(status) + " - Problema en el servidor del proveedor. "
+                "Intenta nuevamente mas tarde. Si persiste, contacta al soporte del servicio."
+            )
+        else:
+            msg = (
+                "Error HTTP " + str(status) + ": " + e.response.reason + ". "
+                "No se pudo descargar el calendario."
+            )
+        return None, msg
+    except requests.exceptions.RequestException as e:
+        msg = (
+            "Error de red: " + str(e) + ". "
+            "Verifica tu conexion a internet y que la URL sea accesible."
+        )
+        return None, msg
+
+    # Validar que el contenido sea un ICS valido
+    content = r.text
+
+    # Verificar que no este vacio
+    if not content or not content.strip():
+        msg = (
+            "El calendario descargado esta vacio. "
+            "El servidor respondio pero no entrego datos. "
+            "Puede ser un calendario sin eventos o un problema temporal."
+        )
+        return None, msg
+
+    # Verificar que tenga el formato iCalendar basico
+    if 'BEGIN:VCALENDAR' not in content:
+        msg = (
+            "El contenido descargado NO es un calendario ICS valido. "
+            "Falta 'BEGIN:VCALENDAR'. Posibles causas:\n"
+            "    - La URL apunta a una pagina web en lugar de un archivo .ics\n"
+            "    - El calendario fue movido o eliminado\n"
+            "    - El proveedor cambio el formato de exportacion\n"
+            "    Solucion: Ve al calendario original y obten un nuevo link de exportacion ICS."
+        )
+        return None, msg
+
+    if 'END:VCALENDAR' not in content:
+        msg = (
+            "El archivo ICS esta incompleto (falta 'END:VCALENDAR'). "
+            "Puede deberse a una descarga interrumpida o un problema del servidor. "
+            "Intenta nuevamente mas tarde."
+        )
+        return None, msg
+
+    # Intentar parsear con icalendar
+    try:
+        cal = Calendar.from_ical(content)
+    except Exception as e:
+        msg = (
+            "Error al parsear el calendario ICS: " + str(e) + ". "
+            "El archivo tiene formato invalido o esta corrupto. "
+            "Intenta descargar manualmente el .ics desde el navegador para verificar."
+        )
+        return None, msg
+
+    return cal, None
 
 def get_month_range(year, month, tz):
     start = tz.localize(dt.datetime(year, month, 1))
@@ -65,211 +228,66 @@ def get_month_range(year, month, tz):
     return start, end
 
 # ------------------------------------------------------------
-# Utilidades robustas: JSON, caché, texto seguro
-# ------------------------------------------------------------
-
-CACHE_DIR = os.path.expanduser("~/.cache/calpy")
-FINANCIAL_CACHE_PATH = os.path.join(CACHE_DIR, "financial_cache.json")
-
-# Puedes subirlo si ejecutas el script muchas veces al día
-FINANCIAL_CACHE_TTL_SECONDS = 15 * 60  # 15 minutos
-
-ANSI_ESCAPE_RE = re.compile(
-    r"""
-    \x1B
-    (?:
-        [@-Z\\-_]
-        |
-        \[
-        [0-?]*
-        [ -/]*
-        [@-~]
-    )
-    """,
-    re.VERBOSE
-)
-
-
-def safe_float(value):
-    try:
-        if value is None:
-            return None
-        return float(value)
-    except Exception:
-        return None
-
-
-def fetch_json(url, params=None, timeout=10, headers=None):
-    """
-    GET JSON con User-Agent y errores claros.
-    """
-    default_headers = {
-        "User-Agent": "calpy/1.0 (+local-script)"
-    }
-    if headers:
-        default_headers.update(headers)
-
-    r = requests.get(url, params=params, timeout=timeout, headers=default_headers)
-
-    # Manejo explícito de rate-limit
-    if r.status_code == 429:
-        raise RuntimeError(f"Rate limit HTTP 429 en {url}")
-
-    r.raise_for_status()
-    return r.json()
-
-
-def load_json_cache(path, ttl_seconds=None):
-    """
-    Carga caché JSON. Si ttl_seconds es None, permite caché stale.
-    """
-    try:
-        if not os.path.exists(path):
-            return None
-
-        with open(path, "r", encoding="utf-8") as f:
-            payload = json.load(f)
-
-        timestamp = payload.get("_timestamp")
-        data = payload.get("data")
-
-        if not data:
-            return None
-
-        if ttl_seconds is not None:
-            if not timestamp or time.time() - timestamp > ttl_seconds:
-                return None
-
-        return data
-    except Exception as e:
-        logging.error(f"Error leyendo caché {path}: {e}")
-        return None
-
-
-def save_json_cache(path, data):
-    try:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        payload = {
-            "_timestamp": time.time(),
-            "data": data
-        }
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(payload, f, ensure_ascii=False, indent=2)
-    except Exception as e:
-        logging.error(f"Error guardando caché {path}: {e}")
-
-
-def read_text_file_safely(path):
-    """
-    Lee archivos TXT tolerando BOM, UTF-8 malo, Windows-1252 y Latin-1.
-    Nunca lanza UnicodeDecodeError.
-    """
-    with open(path, "rb") as f:
-        raw = f.read()
-
-    encodings = ["utf-8-sig", "utf-8", "cp1252", "latin-1"]
-
-    for enc in encodings:
-        try:
-            return raw.decode(enc)
-        except UnicodeDecodeError:
-            continue
-
-    return raw.decode("utf-8", errors="replace")
-
-
-def sanitize_text_for_terminal(text, max_len=None):
-    """
-    Limpia texto para mostrar en terminal:
-    - elimina escapes ANSI inyectados
-    - elimina caracteres de control, surrogates, bidi invisibles, null bytes, etc.
-    - normaliza Unicode
-    - asegura compatibilidad con el encoding de stdout
-    """
-    if text is None:
-        return ""
-
-    text = str(text)
-    text = text.replace("\ufeff", "")  # BOM
-    text = ANSI_ESCAPE_RE.sub("", text)
-    text = unicodedata.normalize("NFC", text)
-
-    cleaned = []
-
-    for ch in text:
-        category = unicodedata.category(ch)
-
-        # Permitimos tab y saltos por si se reutiliza en otro contexto
-        if ch in ("\t", "\n", "\r"):
-            cleaned.append(ch)
-            continue
-
-        # Categorías Unicode que suelen romper o manipular terminal:
-        # Cc control, Cf format/bidi/ZWJ, Cs surrogate, Co private use, Cn unassigned
-        if category.startswith("C"):
-            continue
-
-        cleaned.append(ch)
-
-    text = "".join(cleaned)
-
-    # Compactar espacios raros
-    text = re.sub(r"[ \t]+", " ", text).strip()
-
-    if max_len and len(text) > max_len:
-        text = text[:max_len].rstrip() + "…"
-
-    # Forzar que sea imprimible por la terminal actual
-    encoding = sys.stdout.encoding or "utf-8"
-    text = text.encode(encoding, errors="replace").decode(encoding, errors="replace")
-
-    return text
-
-# ------------------------------------------------------------
 # Calendarios y eventos
 # ------------------------------------------------------------
-# ✨ NUEVO: Agregamos 'cal_type' para saber de qué calendario viene el evento
-def collect_events(ics_url, start, end, tz, cal_type="📅"):
+def collect_events(ics_url, start, end, tz, cal_type="\U0001F4C5", cal_name="desconocido"):
     events = {}
+
+    # Validar URL antes de intentar conexion
+    is_valid, error_msg = validate_calendar_url(ics_url)
+    if not is_valid:
+        return events, "[" + cal_name + "] " + error_msg
+
+    # Descargar y validar calendario
+    cal, error_msg = fetch_ics(ics_url)
+    if error_msg:
+        return events, "[" + cal_name + "] " + error_msg
+
+    if cal is None:
+        return events, "[" + cal_name + "] Error desconocido al procesar el calendario"
+
+    # Procesar eventos
     try:
-        cal = fetch_ics(ics_url)
+        events_count = 0
         for component in cal.walk("VEVENT"):
             summary = str(component.get("summary", "")).strip()
             dtstart = component.decoded("dtstart")
-            
-            # ✨ NUEVO: Extraer la hora si existe
+
+            # Extraer la hora si existe
             if isinstance(dtstart, dt.datetime):
                 time_str = dtstart.astimezone(tz).strftime("%H:%M")
-                sort_key = time_str # Para ordenar cronológicamente
+                sort_key = time_str
                 event_date = dtstart.astimezone(tz).date()
             else:
-                time_str = "Todo el día"
-                sort_key = "00:00" # Para que los de todo el día salgan primero
+                time_str = "Todo el dia"
+                sort_key = "00:00"
                 event_date = dtstart
-            
+
             if start.date() <= event_date < end.date():
-                # ✨ NUEVO: Guardamos una tupla con (clave_orden, hora_mostrar, resumen, tipo_emoji)
                 events.setdefault(event_date, []).append((sort_key, time_str, summary, cal_type))
-                
+                events_count += 1
+
+        # Retornar exito sin mensaje de error
+        return events, None
+
     except Exception as e:
-        logging.error(f"Error calendario {ics_url}: {e}")
-    return events
+        return events, "[" + cal_name + "] Error procesando eventos: " + str(e)
 
 # ------------------------------------------------------------
 # Clima (Open-Meteo)
 # ------------------------------------------------------------
 def get_weather_emoji(code):
     weather_map = {
-        0: "☀️", 1: "🌤️", 2: "⛅", 3: "☁️",
-        45: "🌫️", 48: "🌫️",
-        51: "🌦️", 53: "🌦️", 55: "🌧️",
-        61: "🌧️", 63: "🌧️", 65: "⛈️",
-        71: "🌨️", 73: "🌨️", 75: "❄️", 77: "🌨️",
-        80: "🌦️", 81: "⛈️", 82: "⛈️",
-        85: "🌨️", 86: "❄️",
-        95: "⛈️", 96: "⛈️", 99: "⛈️",
+        0: "\u2600\uFE0F", 1: "\U0001F324\uFE0F", 2: "\u26C5", 3: "\u2601\uFE0F",
+        45: "\U0001F32B\uFE0F", 48: "\U0001F32B\uFE0F",
+        51: "\U0001F326\uFE0F", 53: "\U0001F326\uFE0F", 55: "\U0001F327\uFE0F",
+        61: "\U0001F327\uFE0F", 63: "\U0001F327\uFE0F", 65: "\u26C8\uFE0F",
+        71: "\U0001F328\uFE0F", 73: "\U0001F328\uFE0F", 75: "\u2744\uFE0F", 77: "\U0001F328\uFE0F",
+        80: "\U0001F326\uFE0F", 81: "\u26C8\uFE0F", 82: "\u26C8\uFE0F",
+        85: "\U0001F328\uFE0F", 86: "\u2744\uFE0F",
+        95: "\u26C8\uFE0F", 96: "\u26C8\uFE0F", 99: "\u26C8\uFE0F",
     }
-    return weather_map.get(code, "🌡️")
+    return weather_map.get(code, "\U0001F321\uFE0F")
 
 def get_weather_description(code):
     weather_desc = {
@@ -313,11 +331,11 @@ def fetch_weather_today(config):
             result["sunset"] = daily.get("sunset", [None])[0]
         return result
     except Exception as e:
-        logging.error(f"Error clima: {e}")
+        logging.error("Error clima: " + str(e))
         return None
 
 # ------------------------------------------------------------
-# Astronomía
+# Astronomia
 # ------------------------------------------------------------
 def get_moon_phase(date=None):
     if date is None:
@@ -331,21 +349,21 @@ def get_moon_phase(date=None):
 
 def get_moon_emoji(phase):
     if phase < 0.0625 or phase >= 0.9375:
-        return "🌑"
+        return "\U0001F311"
     elif phase < 0.1875:
-        return "🌒"
+        return "\U0001F312"
     elif phase < 0.3125:
-        return "🌓"
+        return "\U0001F313"
     elif phase < 0.4375:
-        return "🌔"
+        return "\U0001F314"
     elif phase < 0.5625:
-        return "🌕"
+        return "\U0001F315"
     elif phase < 0.6875:
-        return "🌖"
+        return "\U0001F316"
     elif phase < 0.8125:
-        return "🌗"
+        return "\U0001F317"
     else:
-        return "🌘"
+        return "\U0001F318"
 
 def get_moon_name(phase):
     if phase < 0.0625 or phase >= 0.9375:
@@ -369,7 +387,6 @@ def get_moon_name(phase):
 # TODO.txt mejorado
 # ------------------------------------------------------------
 def parse_todo_date(line):
-    import re
     match = re.search(r'(\d{4}-\d{2}-\d{2})', line)
     if match:
         try:
@@ -412,7 +429,7 @@ def parse_todo_file(config):
         ))
         return tasks
     except Exception as e:
-        logging.error(f"Error todo.txt: {e}")
+        logging.error("Error todo.txt: " + str(e))
         return tasks
 
 def get_task_stats(tasks):
@@ -430,296 +447,72 @@ def get_task_stats(tasks):
     }
 
 # ------------------------------------------------------------
-# Finanzas robustas: mindicador.cl + CoinGecko + fallbacks
+# Finanzas (mindicador.cl + CoinGecko)
 # ------------------------------------------------------------
-
-def fetch_mindicador_data(data):
-    try:
-        indicadores = fetch_json("https://mindicador.cl/api", timeout=10)
-        data["UF"] = safe_float(indicadores.get("uf", {}).get("valor"))
-        data["UTM"] = safe_float(indicadores.get("utm", {}).get("valor"))
-        data["USD"] = safe_float(indicadores.get("dolar", {}).get("valor"))
-    except Exception as e:
-        logging.error(f"Error mindicador.cl: {e}")
-
-
-def fetch_brl_to_clp(data):
-    try:
-        rates = fetch_json("https://open.er-api.com/v6/latest/BRL", timeout=10)
-        if rates.get("result") == "success":
-            data["BRL"] = safe_float(rates.get("rates", {}).get("CLP"))
-    except Exception as e:
-        logging.error(f"Error ExchangeRate BRL: {e}")
-
-
-def fetch_usd_to_clp_fallback():
-    """
-    Fallback para obtener USD->CLP si mindicador.cl falla.
-    """
-    try:
-        rates = fetch_json("https://open.er-api.com/v6/latest/USD", timeout=10)
-        if rates.get("result") == "success":
-            return safe_float(rates.get("rates", {}).get("CLP"))
-    except Exception as e:
-        logging.error(f"Error ExchangeRate USD: {e}")
-    return None
-
-
-def fetch_crypto_coingecko(data):
-    """
-    Proveedor primario.
-    """
-    try:
-        crypto = fetch_json(
-            "https://api.coingecko.com/api/v3/simple/price",
-            params={
-                "ids": "bitcoin,bitcoin-cash",
-                "vs_currencies": "clp"
-            },
-            timeout=10
-        )
-
-        btc = safe_float(crypto.get("bitcoin", {}).get("clp"))
-        bch = safe_float(crypto.get("bitcoin-cash", {}).get("clp"))
-
-        if btc:
-            data["BTC"] = btc
-        if bch:
-            data["BCH"] = bch
-
-    except Exception as e:
-        logging.error(f"Error CoinGecko: {e}")
-
-
-def fetch_coinbase_rate_to_clp(symbol):
-    """
-    Coinbase:
-    GET /v2/exchange-rates?currency=BCH
-
-    Devuelve cuántos CLP vale 1 unidad de la moneda base.
-    """
-    try:
-        payload = fetch_json(
-            "https://api.coinbase.com/v2/exchange-rates",
-            params={"currency": symbol},
-            timeout=10
-        )
-
-        rates = payload.get("data", {}).get("rates", {})
-        return safe_float(rates.get("CLP"))
-
-    except Exception as e:
-        logging.error(f"Error Coinbase {symbol}/CLP: {e}")
-        return None
-
-
-def fetch_binance_usdt(symbol):
-    """
-    Binance spot ticker.
-    symbol esperado: BTCUSDT, BCHUSDT, etc.
-    Devuelve precio en USDT.
-    """
-    try:
-        payload = fetch_json(
-            "https://api.binance.com/api/v3/ticker/price",
-            params={"symbol": symbol},
-            timeout=10
-        )
-        return safe_float(payload.get("price"))
-    except Exception as e:
-        logging.error(f"Error Binance {symbol}: {e}")
-        return None
-
-
-def fetch_kraken_usd(pair):
-    """
-    Kraken public ticker.
-    pair esperado: XBTUSD, BCHUSD, etc.
-    Devuelve último precio en USD.
-    """
-    try:
-        payload = fetch_json(
-            "https://api.kraken.com/0/public/Ticker",
-            params={"pair": pair},
-            timeout=10
-        )
-
-        result = payload.get("result", {})
-        if not result:
-            return None
-
-        # Kraken devuelve claves variables, tomamos la primera
-        first_key = next(iter(result))
-        ticker = result[first_key]
-
-        # Campo c = last trade closed [price, lot volume]
-        last_price = ticker.get("c", [None])[0]
-        return safe_float(last_price)
-
-    except Exception as e:
-        logging.error(f"Error Kraken {pair}: {e}")
-        return None
-
-
-def fill_crypto_fallbacks(data):
-    """
-    Completa BTC/BCH si CoinGecko falló o vino incompleto.
-    Orden:
-    1. Coinbase directo a CLP.
-    2. Kraken USD * USDCLP.
-    3. Binance USDT * USDCLP.
-    """
-
-    usd_to_clp = data.get("USD") or fetch_usd_to_clp_fallback()
-
-    crypto_map = {
-        "BTC": {
-            "coinbase": "BTC",
-            "kraken": "XBTUSD",
-            "binance": "BTCUSDT"
-        },
-        "BCH": {
-            "coinbase": "BCH",
-            "kraken": "BCHUSD",
-            "binance": "BCHUSDT"
-        }
-    }
-
-    for asset, providers in crypto_map.items():
-        if data.get(asset):
-            continue
-
-        # 1. Coinbase directo a CLP
-        price_clp = fetch_coinbase_rate_to_clp(providers["coinbase"])
-        if price_clp:
-            data[asset] = price_clp
-            continue
-
-        if not usd_to_clp:
-            continue
-
-        # 2. Kraken USD
-        price_usd = fetch_kraken_usd(providers["kraken"])
-        if price_usd:
-            data[asset] = price_usd * usd_to_clp
-            continue
-
-        # 3. Binance USDT, aproximado como USD
-        price_usdt = fetch_binance_usdt(providers["binance"])
-        if price_usdt:
-            data[asset] = price_usdt * usd_to_clp
-            continue
-
-
 def fetch_financial_data():
-    """
-    Versión robusta con caché y fallbacks.
-
-    Retorna:
-    {
-        'UF': ...,
-        'UTM': ...,
-        'USD': ...,
-        'BRL': ...,
-        'BTC': ...,
-        'BCH': ...
-    }
-    """
-
-    # 1. Si hay caché fresca, usarla directamente.
-    # Esto evita rate limits si ejecutas el script muchas veces.
-    cached_fresh = load_json_cache(
-        FINANCIAL_CACHE_PATH,
-        ttl_seconds=FINANCIAL_CACHE_TTL_SECONDS
-    )
-
-    if cached_fresh:
-        return cached_fresh
-
     data = {}
-
-    # 2. Intentar datos frescos
-    fetch_mindicador_data(data)
-    fetch_brl_to_clp(data)
-    fetch_crypto_coingecko(data)
-    fill_crypto_fallbacks(data)
-
-    # 3. Si falta algo, completar con caché antigua si existe
-    cached_stale = load_json_cache(FINANCIAL_CACHE_PATH, ttl_seconds=None)
-
-    if cached_stale:
-        for key, value in cached_stale.items():
-            if data.get(key) is None and value is not None:
-                data[key] = value
-
-    # 4. Guardar si obtuvimos algo útil
-    if data:
-        save_json_cache(FINANCIAL_CACHE_PATH, data)
-
+    try:
+        r = requests.get("https://mindicador.cl/api", timeout=10)
+        r.raise_for_status()
+        indicadores = r.json()
+        data['UF'] = indicadores.get('uf', {}).get('valor')
+        data['UTM'] = indicadores.get('utm', {}).get('valor')
+        data['USD'] = indicadores.get('dolar', {}).get('valor')
+    except Exception as e:
+        logging.error("Error mindicador.cl: " + str(e))
+    try:
+        r = requests.get(
+            "https://api.coingecko.com/api/v3/simple/price",
+            params={"ids": "bitcoin,bitcoin-cash", "vs_currencies": "clp"},
+            timeout=10
+        )
+        r.raise_for_status()
+        crypto = r.json()
+        data['BTC'] = crypto.get('bitcoin', {}).get('clp')
+        data['BCH'] = crypto.get('bitcoin-cash', {}).get('clp')
+    except Exception as e:
+        logging.error("Error CoinGecko: " + str(e))
+    try:
+        r = requests.get("https://open.er-api.com/v6/latest/BRL", timeout=10)
+        r.raise_for_status()
+        rates = r.json()
+        if rates.get('result') == 'success':
+            brl_to_clp = rates.get('rates', {}).get('CLP')
+            data['BRL'] = brl_to_clp
+    except Exception as e:
+        logging.error("Error ExchangeRate: " + str(e))
     return data
 
 # ------------------------------------------------------------
-# Cita del día robusta
+# Cita del dia
 # ------------------------------------------------------------
-
 def get_random_quote(config):
     try:
         notes_dir = os.path.expanduser(config.get("notes", "directory"))
-
         if not os.path.exists(notes_dir):
             return None
-
-        exclude_files = {
-            "todo.txt",
-            "todo.txt.bak"
-        }
-
-        exclude_dirs = {
-            ".backup",
-            ".stfolder",
-            ".git",
-            "__pycache__"
-        }
-
+        exclude_files = {'todo.txt', 'todo.txt.bak'}
+        exclude_dirs = {'.backup', '.stfolder'}
         quotes = []
-
         for root, dirs, files in os.walk(notes_dir):
             dirs[:] = [d for d in dirs if d not in exclude_dirs]
-
             for file in files:
-                if not file.lower().endswith(".txt"):
-                    continue
-
-                if file in exclude_files:
-                    continue
-
-                file_path = os.path.join(root, file)
-
-                try:
-                    content = read_text_file_safely(file_path)
-
-                    for raw_line in content.splitlines():
-                        line = sanitize_text_for_terminal(raw_line, max_len=500)
-
-                        if not line:
-                            continue
-
-                        if line.startswith("#"):
-                            continue
-
-                        quotes.append(line)
-
-                except Exception as e:
-                    logging.error(f"Error leyendo cita desde {file_path}: {e}")
-                    continue
-
+                if file.endswith('.txt') and file not in exclude_files:
+                    file_path = os.path.join(root, file)
+                    try:
+                        with open(file_path, 'r', encoding='utf-8') as f:
+                            lines = f.readlines()
+                            for line in lines:
+                                line = line.strip()
+                                if line and not line.startswith('#'):
+                                    quotes.append(line)
+                    except:
+                        continue
         if quotes:
             return random.choice(quotes)
-
         return None
-
     except Exception as e:
-        logging.error(f"Error citas: {e}")
+        logging.error("Error citas: " + str(e))
         return None
 
 # ------------------------------------------------------------
@@ -729,9 +522,9 @@ def render_calendar(year, month, events, holidays):
     cal = calendar.Calendar(calendar.MONDAY)
     today = dt.date.today()
     month_name = calendar.month_name[month]
-    title = f"{month_name} {year}"
-    print(f"\n{Colors.BOLD}{Colors.CYAN}{title.center(28)}{Colors.RESET}")
-    print(f"{Colors.BOLD}Lu Ma Mi Ju Vi Sa Do{Colors.RESET}")
+    title = month_name + " " + str(year)
+    print("\n" + Colors.BOLD + Colors.CYAN + title.center(28) + Colors.RESET)
+    print(Colors.BOLD + "Lu Ma Mi Ju Vi Sa Do" + Colors.RESET)
     for week in cal.monthdayscalendar(year, month):
         line = ""
         for i, day in enumerate(week):
@@ -740,18 +533,18 @@ def render_calendar(year, month, events, holidays):
             else:
                 date = dt.date(year, month, day)
                 if date in holidays:
-                    line += f"{Colors.RED}{Colors.BOLD}{day:2d}*{Colors.RESET}"
+                    line += Colors.RED + Colors.BOLD + "{:2d}".format(day) + "*" + Colors.RESET
                 elif date == today:
-                    line += f"{Colors.GREEN}{Colors.BOLD}{day:2d}○{Colors.RESET}"
+                    line += Colors.GREEN + Colors.BOLD + "{:2d}".format(day) + "\u25CB" + Colors.RESET
                 elif date in events:
-                    line += f"{Colors.BLUE}{day:2d}•{Colors.RESET}"
+                    line += Colors.BLUE + "{:2d}".format(day) + "\u2022" + Colors.RESET
                 elif i >= 5:
-                    line += f"{Colors.GRAY}{day:2d} {Colors.RESET}"
+                    line += Colors.GRAY + "{:2d}".format(day) + " " + Colors.RESET
                 else:
-                    line += f"{day:2d} "
+                    line += "{:2d}".format(day) + " "
         print(line)
-    print(f"\n{Colors.GRAY}Leyenda: {Colors.GREEN}○ Hoy{Colors.RESET}  "
-          f"{Colors.BLUE}• Evento{Colors.RESET}  {Colors.RED}* Feriado{Colors.RESET}")
+    print("\n" + Colors.GRAY + "Leyenda: " + Colors.GREEN + "\u25CB Hoy" + Colors.RESET + "  "
+          + Colors.BLUE + "\u2022 Evento" + Colors.RESET + "  " + Colors.RED + "* Feriado" + Colors.RESET)
 
 # ------------------------------------------------------------
 # Main
@@ -766,41 +559,44 @@ def main():
 
     # Saludo inicial
     day_name = calendar.day_name[now.weekday()]
-    print(f"\n{Colors.BOLD}{Colors.CYAN}Buenos días! Hoy es {day_name.capitalize()} {now.day} de {calendar.month_name[month]} de {year}{Colors.RESET}")
-    
+    print("\n" + Colors.BOLD + Colors.CYAN + "Buenos dias! Hoy es " + day_name.capitalize() + " " + str(now.day) + " de " + calendar.month_name[month] + " de " + str(year) + Colors.RESET)
+
     iso_cal = now.date().isocalendar()
     day_of_year = now.date().timetuple().tm_yday
-    print(f"{Colors.GRAY}Semana {iso_cal[1]} · Día {day_of_year} de {year}{Colors.RESET}")
+    print(Colors.GRAY + "Semana " + str(iso_cal[1]) + " \u00B7 Dia " + str(day_of_year) + " de " + str(year) + Colors.RESET)
 
     moon_phase = get_moon_phase()
     moon_emoji = get_moon_emoji(moon_phase)
     moon_name = get_moon_name(moon_phase)
-    print(f"{Colors.GRAY}{moon_emoji} {moon_name}{Colors.RESET}")
+    print(Colors.GRAY + moon_emoji + " " + moon_name + Colors.RESET)
 
     start, end = get_month_range(year, month, tz)
     holidays = {}
     events = {}
+    calendar_errors = []  # NUEVO: Lista para acumular errores
 
-    # ✨ NUEVO: Diccionario para asignar emojis/colores según el nombre del calendario en tu config.ini
+    # Diccionario para asignar emojis/colores segun el nombre del calendario
     TYPE_INDICATORS = {
-        "work": f"{Colors.YELLOW}💼{Colors.RESET}",
-        "trabajo": f"{Colors.YELLOW}💼{Colors.RESET}",
-        "personal": f"{Colors.GREEN}🏠{Colors.RESET}",
-        "holidays": f"{Colors.RED}🎉{Colors.RESET}",
-        "feriados": f"{Colors.RED}🎉{Colors.RESET}",
-        "extra": f"{Colors.CYAN}✨{Colors.RESET}",
-        "extras": f"{Colors.CYAN}✨{Colors.RESET}"
+        "work": Colors.YELLOW + "\U0001F4BC" + Colors.RESET,
+        "trabajo": Colors.YELLOW + "\U0001F4BC" + Colors.RESET,
+        "personal": Colors.GREEN + "\U0001F3E0" + Colors.RESET,
+        "holidays": Colors.RED + "\U0001F389" + Colors.RESET,
+        "feriados": Colors.RED + "\U0001F389" + Colors.RESET,
+        "extra": Colors.CYAN + "\u2728" + Colors.RESET,
+        "extras": Colors.CYAN + "\u2728" + Colors.RESET
     }
 
     # Procesar calendarios principales
     for key, url in config["calendars"].items():
         if key == "extra_cals":
             continue
-        
-        # ✨ NUEVO: Elegir el indicador basado en el nombre del calendario (en minúsculas)
-        indicator = TYPE_INDICATORS.get(key.lower(), f"{Colors.GRAY}📅{Colors.RESET}")
-        
-        ev = collect_events(url, start, end, tz, cal_type=indicator)
+
+        indicator = TYPE_INDICATORS.get(key.lower(), Colors.GRAY + "\U0001F4C5" + Colors.RESET)
+
+        ev, error = collect_events(url, start, end, tz, cal_type=indicator, cal_name=key)
+        if error:
+            calendar_errors.append(error)
+
         if key.lower() in ["holidays", "feriados"]:
             holidays.update(ev)
         else:
@@ -812,12 +608,27 @@ def main():
         extra_cals_raw = config.get("calendars", "extra_cals").strip()
         if extra_cals_raw:
             extra_urls = [u.strip() for u in extra_cals_raw.replace('\n', ',').split(',') if u.strip()]
-            for url in extra_urls:
-                ev = collect_events(url, start, end, tz, cal_type=TYPE_INDICATORS.get("extra"))
+            for i, url in enumerate(extra_urls, 1):
+                ev, error = collect_events(url, start, end, tz, 
+                                          cal_type=TYPE_INDICATORS.get("extra"), 
+                                          cal_name="extra_cals #" + str(i))
+                if error:
+                    calendar_errors.append(error)
                 for d, items in ev.items():
                     events.setdefault(d, []).extend(items)
 
-    # Cuenta regresiva al próximo feriado
+    # NUEVO: Mostrar resumen de errores de calendarios ANTES del calendario
+    if calendar_errors:
+        print("\n" + Colors.BOLD + Colors.RED + "\u26A0\uFE0F  Problemas con calendarios (" + str(len(calendar_errors)) + "):" + Colors.RESET)
+        for i, err in enumerate(calendar_errors, 1):
+            print("  " + Colors.RED + str(i) + "." + Colors.RESET + " " + err)
+        print("\n" + Colors.GRAY + "\U0001F4A1 Tip: Revisa tu config.ini en " + CONFIG_PATH + Colors.RESET)
+        print(Colors.GRAY + "   Para obtener links ICS compatibles:" + Colors.RESET)
+        print(Colors.GRAY + "   - Google Calendar: Configuracion -> Integrar calendario -> URL publica iCal" + Colors.RESET)
+        print(Colors.GRAY + "   - Outlook: Compartir -> Publicar calendario -> Enlaces ICS" + Colors.RESET)
+        print(Colors.GRAY + "   - Zoho Calendar: Configuracion -> Exportar -> Formato iCal" + Colors.RESET)
+
+    # Cuenta regresiva al proximo feriado
     next_holiday = None
     for d in sorted(holidays.keys()):
         if d >= today:
@@ -826,38 +637,44 @@ def main():
     if next_holiday:
         days_until = (next_holiday - today).days
         if days_until == 0:
-            print(f"{Colors.RED}{Colors.BOLD}🎉 Hoy es feriado!{Colors.RESET}")
+            print("\n" + Colors.RED + Colors.BOLD + "\U0001F389 Hoy es feriado!" + Colors.RESET)
         else:
-            print(f"{Colors.GRAY}Próximo feriado: {next_holiday.strftime('%d/%m')} ({days_until} días){Colors.RESET}")
+            print("\n" + Colors.GRAY + "Proximo feriado: " + next_holiday.strftime('%d/%m') + " (" + str(days_until) + " dias)" + Colors.RESET)
 
     render_calendar(year, month, events, holidays)
 
-    # ✨ NUEVO: Renderizado de eventos separado (Hoy vs Próximos)
-    print(f"\n{Colors.BOLD}Eventos próximos:{Colors.RESET}")
-    
+    # Renderizado de eventos separado (Hoy vs Proximos)
+    print("\n" + Colors.BOLD + "Eventos proximos:" + Colors.RESET)
+
     # 1. Eventos de HOY
     today_events = events.get(today, [])
     if today_events:
-        today_events.sort(key=lambda x: x[0]) # Ordenar por hora
+        today_events.sort(key=lambda x: x[0])
         for sort_key, time_str, summary, indicator in today_events:
-            time_display = f"{Colors.BOLD}{time_str}{Colors.RESET}" if time_str != "Todo el día" else f"{Colors.GRAY}Todo el día{Colors.RESET}"
-            print(f"  {Colors.GREEN}Hoy{Colors.RESET} {time_display} {indicator} {summary}")
+            if time_str != "Todo el dia":
+                time_display = Colors.BOLD + time_str + Colors.RESET
+            else:
+                time_display = Colors.GRAY + "Todo el dia" + Colors.RESET
+            print("  " + Colors.GREEN + "Hoy" + Colors.RESET + " " + time_display + " " + indicator + " " + summary)
     else:
-        print(f"  {Colors.GRAY}No hay eventos para hoy.{Colors.RESET}")
+        print("  " + Colors.GRAY + "No hay eventos para hoy." + Colors.RESET)
 
-    # ✨ NUEVO: Separador visual
-    print(f"\n{Colors.GRAY}{'─' * 45} Próximos días {'─' * 45}{Colors.RESET}")
+    # Separador visual
+    print("\n" + Colors.GRAY + "\u2500" * 45 + " Proximos dias " + "\u2500" * 45 + Colors.RESET)
 
     # 2. Eventos FUTUROS
     displayed = 0
     for d in sorted(events):
         if d > today and displayed < 10:
             day_events = events[d]
-            day_events.sort(key=lambda x: x[0]) # Ordenar por hora
+            day_events.sort(key=lambda x: x[0])
             for sort_key, time_str, summary, indicator in day_events:
                 day_name_short = calendar.day_name[d.weekday()][:3]
-                time_display = f"{Colors.BOLD}{time_str}{Colors.RESET}" if time_str != "Todo el día" else f"{Colors.GRAY}Todo el día{Colors.RESET}"
-                print(f"  {Colors.CYAN}{day_name_short} {d.strftime('%d/%m')}{Colors.RESET} {time_display} {indicator} {summary}")
+                if time_str != "Todo el dia":
+                    time_display = Colors.BOLD + time_str + Colors.RESET
+                else:
+                    time_display = Colors.GRAY + "Todo el dia" + Colors.RESET
+                print("  " + Colors.CYAN + day_name_short + " " + d.strftime('%d/%m') + Colors.RESET + " " + time_display + " " + indicator + " " + summary)
                 displayed += 1
 
     # Clima
@@ -866,38 +683,39 @@ def main():
         if weather:
             emoji = get_weather_emoji(weather['code'])
             desc = get_weather_description(weather['code'])
-            print(f"\n{Colors.BOLD}Clima hoy:{Colors.RESET} {emoji} {desc}")
-            print(f"  Actual: {Colors.YELLOW}{weather['temp']:.1f}°C{Colors.RESET}", end="")
+            print("\n" + Colors.BOLD + "Clima hoy:" + Colors.RESET + " " + emoji + " " + desc)
+            temp_str = "  Actual: " + Colors.YELLOW + "{:.1f}".format(weather['temp']) + "\u00B0C" + Colors.RESET
+            print(temp_str, end="")
             if weather.get('temp_min') is not None and weather.get('temp_max') is not None:
-                print(f"  |  Min: {Colors.BLUE}{weather['temp_min']:.1f}°C{Colors.RESET}"
-                      f"  Max: {Colors.RED}{weather['temp_max']:.1f}°C{Colors.RESET}")
+                print("  |  Min: " + Colors.BLUE + "{:.1f}".format(weather['temp_min']) + "\u00B0C" + Colors.RESET
+                      + "  Max: " + Colors.RED + "{:.1f}".format(weather['temp_max']) + "\u00B0C" + Colors.RESET)
             else:
                 print()
-            print(f"  Viento: {weather['wind']:.1f} km/h")
+            print("  Viento: " + "{:.1f}".format(weather['wind']) + " km/h")
             if weather.get('sunrise') and weather.get('sunset'):
                 sunrise = weather['sunrise'].split('T')[1] if 'T' in weather['sunrise'] else weather['sunrise']
                 sunset = weather['sunset'].split('T')[1] if 'T' in weather['sunset'] else weather['sunset']
-                print(f"  🌅 Amanecer: {Colors.YELLOW}{sunrise}{Colors.RESET}  |  🌇 Atardecer: {Colors.MAGENTA}{sunset}{Colors.RESET}")
+                print("  \U0001F305 Amanecer: " + Colors.YELLOW + sunrise + Colors.RESET + "  |  \U0001F307 Atardecer: " + Colors.MAGENTA + sunset + Colors.RESET)
 
     # Finanzas
     if config.getboolean("financial", "enabled", fallback=True):
         fin_data = fetch_financial_data()
         if fin_data:
-            print(f"\n{Colors.BOLD}Indicadores financieros:{Colors.RESET}")
+            print("\n" + Colors.BOLD + "Indicadores financieros:" + Colors.RESET)
             if fin_data.get('USD'):
-                print(f"  💵 USD: {Colors.GREEN}${fin_data['USD']:,.2f}{Colors.RESET}", end="")
+                print("  \U0001F4B5 USD: " + Colors.GREEN + "${:,.2f}".format(fin_data['USD']) + Colors.RESET, end="")
             if fin_data.get('UF'):
-                print(f"  |  🏠 UF: {Colors.YELLOW}${fin_data['UF']:,.2f}{Colors.RESET}", end="")
+                print("  |  \U0001F3E0 UF: " + Colors.YELLOW + "${:,.2f}".format(fin_data['UF']) + Colors.RESET, end="")
             if fin_data.get('UTM'):
-                print(f"  |  📊 UTM: {Colors.CYAN}${fin_data['UTM']:,.0f}{Colors.RESET}")
+                print("  |  \U0001F4CA UTM: " + Colors.CYAN + "${:,.0f}".format(fin_data['UTM']) + Colors.RESET)
             else:
                 print()
             if fin_data.get('BRL'):
-                print(f"  🇧🇷 BRL: {Colors.GREEN}R$ 1 = ${fin_data['BRL']:,.2f} CLP{Colors.RESET}", end="")
+                print("  \U0001F1E7\U0001F1F7 BRL: " + Colors.GREEN + "R$ 1 = ${:,.2f} CLP".format(fin_data['BRL']) + Colors.RESET, end="")
             if fin_data.get('BTC'):
-                print(f"  |  ₿ BTC: {Colors.MAGENTA}${fin_data['BTC']:,.0f}{Colors.RESET}", end="")
+                print("  |  \u20BF BTC: " + Colors.MAGENTA + "${:,.0f}".format(fin_data['BTC']) + Colors.RESET, end="")
             if fin_data.get('BCH'):
-                print(f"  |  🪙 BCH: {Colors.YELLOW}${fin_data['BCH']:,.0f}{Colors.RESET}")
+                print("  |  \U0001FA99 BCH: " + Colors.YELLOW + "${:,.0f}".format(fin_data['BCH']) + Colors.RESET)
             else:
                 print()
 
@@ -905,11 +723,12 @@ def main():
     tasks = parse_todo_file(config)
     if tasks:
         stats = get_task_stats(tasks)
-        print(f"\n{Colors.BOLD}Tareas pendientes:{Colors.RESET} {Colors.GRAY}({stats['total']} total){Colors.RESET}")
+        print("\n" + Colors.BOLD + "Tareas pendientes:" + Colors.RESET + " " + Colors.GRAY + "(" + str(stats['total']) + " total)" + Colors.RESET)
         if stats['overdue'] > 0:
-            print(f"  {Colors.RED}⚠️  {stats['overdue']} vencida{'' if stats['overdue'] == 1 else 's'}{Colors.RESET}")
+            suffix = "" if stats['overdue'] == 1 else "s"
+            print("  " + Colors.RED + "\u26A0\uFE0F  " + str(stats['overdue']) + " vencida" + suffix + Colors.RESET)
         if stats['today'] > 0:
-            print(f"  {Colors.GREEN}✓ {stats['today']} para hoy{Colors.RESET}")
+            print("  " + Colors.GREEN + "\u2713 " + str(stats['today']) + " para hoy" + Colors.RESET)
         print()
         for i, t in enumerate(tasks, 1):
             task_text = t['text']
@@ -917,23 +736,25 @@ def main():
             priority = t['priority']
             if task_date and task_date < today:
                 color = Colors.RED
-                prefix = "⚠️ "
+                prefix = "\u26A0\uFE0F "
             elif task_date and task_date == today:
                 color = Colors.GREEN
-                prefix = "✓ "
+                prefix = "\u2713 "
             else:
                 color = Colors.YELLOW
-                prefix = "• "
-            priority_str = f"{Colors.MAGENTA}({priority}){Colors.RESET} " if priority else ""
-            print(f"  {color}{prefix}{Colors.RESET}{priority_str}{task_text}")
+                prefix = "\u2022 "
+            if priority:
+                priority_str = Colors.MAGENTA + "(" + priority + ")" + Colors.RESET + " "
+            else:
+                priority_str = ""
+            print("  " + color + prefix + Colors.RESET + priority_str + task_text)
 
-    # Cita del día
+    # Cita del dia
     if config.getboolean("quotes", "enabled", fallback=True):
         quote = get_random_quote(config)
         if quote:
-            quote = sanitize_text_for_terminal(quote, max_len=500)
-            print(f"\n{Colors.BOLD}💭 Cita del día:{Colors.RESET}")
-            print(f"  {Colors.GRAY}{quote}{Colors.RESET}")
+            print("\n" + Colors.BOLD + "\U0001F4AD Cita del dia:" + Colors.RESET)
+            print("  " + Colors.GRAY + quote + Colors.RESET)
     print()
 
 if __name__ == "__main__":
