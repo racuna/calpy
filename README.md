@@ -11,7 +11,7 @@ A beautiful, feature-rich terminal calendar and daily dashboard for Python 3. It
 - **iCalendar Support** — Fetch and display events from multiple `.ics` feeds (Google Calendar, Nextcloud, etc.)
 - **Weather** — Current conditions, min/max temps, wind speed, sunrise & sunset via [Open-Meteo](https://open-meteo.com) (no API key required)
 - **Moon Phase** — Accurate lunar phase calculation with emoji icons
-- **Financial Indicators** — Chilean economic data (UF, UTM, USD) via [mindicador.cl](https://mindicador.cl), crypto prices (BTC, BCH) via [CoinGecko](https://coingecko.com), and BRL exchange rate
+- **Financial Indicators** — Chilean economic data (UF, UTM, USD) via [findic.cl](https://findic.cl), crypto prices (BTC, BCH) via [CoinGecko](https://coingecko.com), and BRL exchange rate
 - **Todo.txt Integration** — Reads and displays tasks from a `todo.txt` file, sorted by priority and due date, with overdue highlighting
 - **Daily Quotes** — Random quotes from `.txt` files in your notes directory
 - **Holiday Countdown** — Days until the next holiday from your holiday calendar
@@ -141,9 +141,10 @@ Place `.txt` files in your notes directory (excluding `todo.txt` and `.backup/`)
 ## Example Output
 
 ```
- Buenos días! Hoy es Miércoles 3 de June de 2026
-Semana 23 · Día 154 de 2026
-🌔 Gibosa creciente
+Buenos dias! Hoy es Friday 3 de July de 2026
+Semana 27 · Dia 184 de 2026
+Progreso del año: [████████████░░░░░░░░░░░░░]  50.4% (184/365 días)
+🌗 Gibosa menguante
 Próximo feriado: 21/06 (18 días)
 
       June 2026
