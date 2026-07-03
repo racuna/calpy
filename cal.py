@@ -13,13 +13,11 @@ import re
 from urllib.parse import urlparse
 from dateutil.rrule import rrulestr
 from icalendar import Calendar
-
 # ------------------------------------------------------------
 # Configuracion base
 # ------------------------------------------------------------
 CONFIG_PATH = os.path.expanduser("~/.config/calpy/config.ini")
 logging.basicConfig(level=logging.ERROR)
-
 # Colores ANSI
 class Colors:
     RESET = '\033[0m'
@@ -32,7 +30,6 @@ class Colors:
     CYAN = '\033[96m'
     GRAY = '\033[90m'
     ORANGE = '\033[38;5;208m'
-
 # ------------------------------------------------------------
 # Utilidades
 # ------------------------------------------------------------
@@ -53,11 +50,9 @@ def validate_calendar_url(url):
     parsed = urlparse(url.strip())
     if not parsed.scheme or not parsed.netloc:
         return False, "URL malformada: no es una URL valida"
-
     # 2. Verificar que use HTTPS (seguridad)
     if parsed.scheme != 'https':
         return False, "URL insegura: debe usar HTTPS, no " + parsed.scheme
-
     # 3. Verificar que termine en .ics o sea un endpoint conocido de calendario
     path = parsed.path.lower()
     known_calendar_hosts = [
@@ -69,10 +64,8 @@ def validate_calendar_url(url):
         'icloud.com',
         'caldav',
     ]
-
     is_known_host = any(host in parsed.netloc.lower() for host in known_calendar_hosts)
     has_ics_extension = path.endswith('.ics')
-
     if not has_ics_extension and not is_known_host:
         msg = (
             "URL no reconocida como calendario ICS. "
@@ -80,7 +73,6 @@ def validate_calendar_url(url):
             "(Google Calendar, Outlook, Zoho, etc.)"
         )
         return False, msg
-
     # 4. Validaciones especificas por proveedor
     if 'calendar.google.com' in parsed.netloc.lower():
         if '/ical/' not in path and '/public/' not in path and '/private-' not in path:
@@ -90,7 +82,6 @@ def validate_calendar_url(url):
                 "'Integrar calendario' -> 'URL publica en formato iCal'"
             )
             return False, msg
-
     if 'outlook.office365.com' in parsed.netloc.lower() or 'outlook.live.com' in parsed.netloc.lower():
         if '/calendar.ics' not in path and '/owa/calendar/' not in path:
             msg = (
@@ -99,7 +90,6 @@ def validate_calendar_url(url):
                 "'Publicar este calendario' -> 'Enlaces ICS'"
             )
             return False, msg
-
     if 'calendar.zoho.com' in parsed.netloc.lower():
         if '/ical/' not in path:
             msg = (
@@ -108,7 +98,6 @@ def validate_calendar_url(url):
                 "'Exportar calendario' -> 'Formato iCal'"
             )
             return False, msg
-
     return True, None
 
 def fetch_ics(url):
@@ -173,10 +162,8 @@ def fetch_ics(url):
             "Verifica tu conexion a internet y que la URL sea accesible."
         )
         return None, msg
-
     # Validar que el contenido sea un ICS valido
     content = r.text
-
     # Verificar que no este vacio
     if not content or not content.strip():
         msg = (
@@ -185,7 +172,6 @@ def fetch_ics(url):
             "Puede ser un calendario sin eventos o un problema temporal."
         )
         return None, msg
-
     # Verificar que tenga el formato iCalendar basico
     if 'BEGIN:VCALENDAR' not in content:
         msg = (
@@ -197,7 +183,6 @@ def fetch_ics(url):
             "    Solucion: Ve al calendario original y obten un nuevo link de exportacion ICS."
         )
         return None, msg
-
     if 'END:VCALENDAR' not in content:
         msg = (
             "El archivo ICS esta incompleto (falta 'END:VCALENDAR'). "
@@ -205,7 +190,6 @@ def fetch_ics(url):
             "Intenta nuevamente mas tarde."
         )
         return None, msg
-
     # Intentar parsear con icalendar
     try:
         cal = Calendar.from_ical(content)
@@ -216,7 +200,6 @@ def fetch_ics(url):
             "Intenta descargar manualmente el .ics desde el navegador para verificar."
         )
         return None, msg
-
     return cal, None
 
 def get_month_range(year, month, tz):
@@ -232,27 +215,22 @@ def get_month_range(year, month, tz):
 # ------------------------------------------------------------
 def collect_events(ics_url, start, end, tz, cal_type="\U0001F4C5", cal_name="desconocido"):
     events = {}
-
     # Validar URL antes de intentar conexion
     is_valid, error_msg = validate_calendar_url(ics_url)
     if not is_valid:
         return events, "[" + cal_name + "] " + error_msg
-
     # Descargar y validar calendario
     cal, error_msg = fetch_ics(ics_url)
     if error_msg:
         return events, "[" + cal_name + "] " + error_msg
-
     if cal is None:
         return events, "[" + cal_name + "] Error desconocido al procesar el calendario"
-
     # Procesar eventos
     try:
         events_count = 0
         for component in cal.walk("VEVENT"):
             summary = str(component.get("summary", "")).strip()
             dtstart = component.decoded("dtstart")
-
             # Extraer la hora si existe
             if isinstance(dtstart, dt.datetime):
                 time_str = dtstart.astimezone(tz).strftime("%H:%M")
@@ -262,14 +240,11 @@ def collect_events(ics_url, start, end, tz, cal_type="\U0001F4C5", cal_name="des
                 time_str = "Todo el dia"
                 sort_key = "00:00"
                 event_date = dtstart
-
             if start.date() <= event_date < end.date():
                 events.setdefault(event_date, []).append((sort_key, time_str, summary, cal_type))
                 events_count += 1
-
         # Retornar exito sin mensaje de error
         return events, None
-
     except Exception as e:
         return events, "[" + cal_name + "] Error procesando eventos: " + str(e)
 
@@ -452,7 +427,7 @@ def get_task_stats(tasks):
 def fetch_financial_data():
     data = {}
     try:
-        r = requests.get("https://mindicador.cl/api", timeout=10)
+        r = requests.get("https://findic.cl/api", timeout=10)
         r.raise_for_status()
         indicadores = r.json()
         data['UF'] = indicadores.get('uf', {}).get('valor')
@@ -502,10 +477,10 @@ def get_random_quote(config):
                     try:
                         with open(file_path, 'r', encoding='utf-8') as f:
                             lines = f.readlines()
-                            for line in lines:
-                                line = line.strip()
-                                if line and not line.startswith('#'):
-                                    quotes.append(line)
+                        for line in lines:
+                            line = line.strip()
+                            if line and not line.startswith('#'):
+                                quotes.append(line)
                     except:
                         continue
         if quotes:
@@ -514,6 +489,43 @@ def get_random_quote(config):
     except Exception as e:
         logging.error("Error citas: " + str(e))
         return None
+
+# ------------------------------------------------------------
+# Progreso del año
+# ------------------------------------------------------------
+def render_year_progress(year, day_of_year):
+    """
+    Renderiza el porcentaje y barra de progreso de lo que va del año.
+    Considera años bisiestos (366 días) vs normales (365 días).
+    """
+    total_days = 366 if calendar.isleap(year) else 365
+    # Porcentaje con 1 decimal
+    percentage = (day_of_year / total_days) * 100
+    # Barra de 25 caracteres
+    bar_width = 25
+    filled = int(round(bar_width * percentage / 100))
+    empty = bar_width - filled
+    # Caracteres de la barra
+    filled_char = "█"
+    empty_char = "░"
+    bar = filled_char * filled + empty_char * empty
+    # Color dinámico según el progreso
+    if percentage < 33:
+        color = Colors.GREEN
+    elif percentage < 66:
+        color = Colors.YELLOW
+    elif percentage < 90:
+        color = Colors.ORANGE
+    else:
+        color = Colors.RED
+    # Formato: [████████████░░░░░░░░░░░░░] 50.0% (182/365 días)
+    progress_line = (
+        Colors.GRAY + "  Progreso del año: " + Colors.RESET
+        + color + Colors.BOLD + "[" + bar + "]" + Colors.RESET
+        + " " + color + Colors.BOLD + "{:5.1f}%".format(percentage) + Colors.RESET
+        + " " + Colors.GRAY + "(" + str(day_of_year) + "/" + str(total_days) + " días)" + Colors.RESET
+    )
+    print(progress_line)
 
 # ------------------------------------------------------------
 # Renderizado
@@ -556,25 +568,22 @@ def main():
     month = now.month
     tz = pytz.timezone(config.get("location", "timezone"))
     today = dt.date.today()
-
     # Saludo inicial
     day_name = calendar.day_name[now.weekday()]
     print("\n" + Colors.BOLD + Colors.CYAN + "Buenos dias! Hoy es " + day_name.capitalize() + " " + str(now.day) + " de " + calendar.month_name[month] + " de " + str(year) + Colors.RESET)
-
     iso_cal = now.date().isocalendar()
     day_of_year = now.date().timetuple().tm_yday
     print(Colors.GRAY + "Semana " + str(iso_cal[1]) + " \u00B7 Dia " + str(day_of_year) + " de " + str(year) + Colors.RESET)
-
+    # NUEVO: Progreso del año con barra de carga
+    render_year_progress(year, day_of_year)
     moon_phase = get_moon_phase()
     moon_emoji = get_moon_emoji(moon_phase)
     moon_name = get_moon_name(moon_phase)
     print(Colors.GRAY + moon_emoji + " " + moon_name + Colors.RESET)
-
     start, end = get_month_range(year, month, tz)
     holidays = {}
     events = {}
     calendar_errors = []  # NUEVO: Lista para acumular errores
-
     # Diccionario para asignar emojis/colores segun el nombre del calendario
     TYPE_INDICATORS = {
         "work": Colors.YELLOW + "\U0001F4BC" + Colors.RESET,
@@ -585,38 +594,32 @@ def main():
         "extra": Colors.CYAN + "\u2728" + Colors.RESET,
         "extras": Colors.CYAN + "\u2728" + Colors.RESET
     }
-
     # Procesar calendarios principales
     for key, url in config["calendars"].items():
         if key == "extra_cals":
             continue
-
         indicator = TYPE_INDICATORS.get(key.lower(), Colors.GRAY + "\U0001F4C5" + Colors.RESET)
-
         ev, error = collect_events(url, start, end, tz, cal_type=indicator, cal_name=key)
         if error:
             calendar_errors.append(error)
-
         if key.lower() in ["holidays", "feriados"]:
             holidays.update(ev)
         else:
             for d, items in ev.items():
                 events.setdefault(d, []).extend(items)
-
     # Procesar calendarios extra
     if config.has_option("calendars", "extra_cals"):
         extra_cals_raw = config.get("calendars", "extra_cals").strip()
         if extra_cals_raw:
             extra_urls = [u.strip() for u in extra_cals_raw.replace('\n', ',').split(',') if u.strip()]
             for i, url in enumerate(extra_urls, 1):
-                ev, error = collect_events(url, start, end, tz, 
-                                          cal_type=TYPE_INDICATORS.get("extra"), 
-                                          cal_name="extra_cals #" + str(i))
+                ev, error = collect_events(url, start, end, tz,
+                                           cal_type=TYPE_INDICATORS.get("extra"),
+                                           cal_name="extra_cals #" + str(i))
                 if error:
                     calendar_errors.append(error)
                 for d, items in ev.items():
                     events.setdefault(d, []).extend(items)
-
     # NUEVO: Mostrar resumen de errores de calendarios ANTES del calendario
     if calendar_errors:
         print("\n" + Colors.BOLD + Colors.RED + "\u26A0\uFE0F  Problemas con calendarios (" + str(len(calendar_errors)) + "):" + Colors.RESET)
@@ -627,7 +630,6 @@ def main():
         print(Colors.GRAY + "   - Google Calendar: Configuracion -> Integrar calendario -> URL publica iCal" + Colors.RESET)
         print(Colors.GRAY + "   - Outlook: Compartir -> Publicar calendario -> Enlaces ICS" + Colors.RESET)
         print(Colors.GRAY + "   - Zoho Calendar: Configuracion -> Exportar -> Formato iCal" + Colors.RESET)
-
     # Cuenta regresiva al proximo feriado
     next_holiday = None
     for d in sorted(holidays.keys()):
@@ -640,12 +642,9 @@ def main():
             print("\n" + Colors.RED + Colors.BOLD + "\U0001F389 Hoy es feriado!" + Colors.RESET)
         else:
             print("\n" + Colors.GRAY + "Proximo feriado: " + next_holiday.strftime('%d/%m') + " (" + str(days_until) + " dias)" + Colors.RESET)
-
     render_calendar(year, month, events, holidays)
-
     # Renderizado de eventos separado (Hoy vs Proximos)
     print("\n" + Colors.BOLD + "Eventos proximos:" + Colors.RESET)
-
     # 1. Eventos de HOY
     today_events = events.get(today, [])
     if today_events:
@@ -658,10 +657,8 @@ def main():
             print("  " + Colors.GREEN + "Hoy" + Colors.RESET + " " + time_display + " " + indicator + " " + summary)
     else:
         print("  " + Colors.GRAY + "No hay eventos para hoy." + Colors.RESET)
-
     # Separador visual
     print("\n" + Colors.GRAY + "\u2500" * 45 + " Proximos dias " + "\u2500" * 45 + Colors.RESET)
-
     # 2. Eventos FUTUROS
     displayed = 0
     for d in sorted(events):
@@ -675,8 +672,7 @@ def main():
                 else:
                     time_display = Colors.GRAY + "Todo el dia" + Colors.RESET
                 print("  " + Colors.CYAN + day_name_short + " " + d.strftime('%d/%m') + Colors.RESET + " " + time_display + " " + indicator + " " + summary)
-                displayed += 1
-
+            displayed += 1
     # Clima
     if config.getboolean("weather", "enabled", fallback=True):
         weather = fetch_weather_today(config)
@@ -696,7 +692,6 @@ def main():
                 sunrise = weather['sunrise'].split('T')[1] if 'T' in weather['sunrise'] else weather['sunrise']
                 sunset = weather['sunset'].split('T')[1] if 'T' in weather['sunset'] else weather['sunset']
                 print("  \U0001F305 Amanecer: " + Colors.YELLOW + sunrise + Colors.RESET + "  |  \U0001F307 Atardecer: " + Colors.MAGENTA + sunset + Colors.RESET)
-
     # Finanzas
     if config.getboolean("financial", "enabled", fallback=True):
         fin_data = fetch_financial_data()
@@ -718,7 +713,6 @@ def main():
                 print("  |  \U0001FA99 BCH: " + Colors.YELLOW + "${:,.0f}".format(fin_data['BCH']) + Colors.RESET)
             else:
                 print()
-
     # Tareas
     tasks = parse_todo_file(config)
     if tasks:
@@ -748,7 +742,6 @@ def main():
             else:
                 priority_str = ""
             print("  " + color + prefix + Colors.RESET + priority_str + task_text)
-
     # Cita del dia
     if config.getboolean("quotes", "enabled", fallback=True):
         quote = get_random_quote(config)
