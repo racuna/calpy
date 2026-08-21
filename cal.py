@@ -213,40 +213,146 @@ def get_month_range(year, month, tz):
 # ------------------------------------------------------------
 # Calendarios y eventos
 # ------------------------------------------------------------
-def collect_events(ics_url, start, end, tz, cal_type="\U0001F4C5", cal_name="desconocido"):
+def expand_occurrences(component, start, end, tz):
+    """
+    Expande un VEVENT (puntual o recurrente) en una lista de ocurrencias
+    dentro del rango [start, end).
+    Retorna lista de tuplas: (sort_key, time_str, event_date)
+    """
+    occurrences = []
+
+    dtstart = component.decoded("dtstart")
+    is_all_day = not isinstance(dtstart, dt.datetime)
+
+    # --- Duración del evento ---
+    if "dtend" in component:
+        dtend = component.decoded("dtend")
+        if is_all_day:
+            duration = dt.timedelta(days=(dtend - dtstart).days)
+        else:
+            duration = dtend - dtstart
+    elif "duration" in component:
+        duration = component.decoded("duration").dt
+    else:
+        duration = dt.timedelta(days=1) if is_all_day else dt.timedelta(hours=1)
+
+    # --- Fechas excluidas (EXDATE) ---
+    exdates = set()
+    if "exdate" in component:
+        exdate_prop = component.decoded("exdate")
+        if not isinstance(exdate_prop, list):
+            exdate_prop = [exdate_prop]
+        for ex_list in exdate_prop:
+            if not isinstance(ex_list, list):
+                ex_list = [ex_list]
+            for ex in ex_list:
+                if isinstance(ex, dt.datetime):
+                    exdates.add(ex.astimezone(tz).date())
+                else:
+                    exdates.add(ex)
+
+    # --- Convertir dtstart a naive (en hora local del usuario) para RRULE ---
+    if isinstance(dtstart, dt.datetime):
+        if dtstart.tzinfo is not None:
+            dtstart_local = dtstart.astimezone(tz).replace(tzinfo=None)
+        else:
+            dtstart_local = dtstart
+        dtstart_naive = dtstart_local
+    else:
+        dtstart_naive = dt.datetime.combine(dtstart, dt.time.min)
+
+    # --- Generar ocurrencias base (todas naive) ---
+    base_dates = []
+
+    # 1) Expandir RRULE
+    if "rrule" in component:
+        rrule_prop = component.decoded("rrule")
+        rrule_str = rrule_prop.to_ical().decode("utf-8")
+        # Formato naive: sin Z, sin offset
+        dtstart_str = dtstart_naive.strftime("%Y%m%dT%H%M%S")
+        full_rrule = f"DTSTART:{dtstart_str}\nRRULE:{rrule_str}"
+
+        try:
+            rule = rrulestr(full_rrule, ignoretz=True)
+            # Window también naive
+            window_start = start.replace(tzinfo=None) if isinstance(start, dt.datetime) else dt.datetime.combine(start, dt.time.min)
+            window_end = end.replace(tzinfo=None) if isinstance(end, dt.datetime) else dt.datetime.combine(end, dt.time.min)
+            for occ in rule.between(window_start, window_end, inc=True):
+                base_dates.append(occ)
+        except Exception as e:
+            logging.error(f"Error expandiendo RRULE: {e}")
+            # Fallback: al menos el DTSTART original
+            base_dates.append(dtstart_naive)
+    else:
+        # Sin RRULE: solo el DTSTART
+        base_dates.append(dtstart_naive)
+
+    # 2) RDATE (fechas adicionales explícitas)
+    if "rdate" in component:
+        rdate_prop = component.decoded("rdate")
+        if not isinstance(rdate_prop, list):
+            rdate_prop = [rdate_prop]
+        for rd_list in rdate_prop:
+            if not isinstance(rd_list, list):
+                rd_list = [rd_list]
+            for rd in rd_list:
+                if isinstance(rd, dt.datetime):
+                    if rd.tzinfo is not None:
+                        rd = rd.astimezone(tz).replace(tzinfo=None)
+                    base_dates.append(rd)
+                else:
+                    base_dates.append(dt.datetime.combine(rd, dt.time.min))
+
+    # --- Construir ocurrencias finales ---
+    seen = set()
+    start_date = start.date() if isinstance(start, dt.datetime) else start
+    end_date = end.date() if isinstance(end, dt.datetime) else end
+
+    for occ_naive in base_dates:
+        occ_date = occ_naive.date()
+        if occ_date in exdates:
+            continue
+        if not (start_date <= occ_date < end_date):
+            continue
+        if occ_date in seen:
+            continue
+        seen.add(occ_date)
+
+        if is_all_day:
+            time_str = "Todo el dia"
+            sort_key = "00:00"
+        else:
+            time_str = occ_naive.strftime("%H:%M")
+            sort_key = time_str
+
+        occurrences.append((sort_key, time_str, occ_date))
+
+    return occurrences
+
+
+def collect_events(ics_url, start, end, tz, cal_type="📅", cal_name="desconocido"):
     events = {}
-    # Validar URL antes de intentar conexion
+
     is_valid, error_msg = validate_calendar_url(ics_url)
     if not is_valid:
-        return events, "[" + cal_name + "] " + error_msg
-    # Descargar y validar calendario
+        return events, f"[{cal_name}] {error_msg}"
+
     cal, error_msg = fetch_ics(ics_url)
-    if error_msg:
-        return events, "[" + cal_name + "] " + error_msg
-    if cal is None:
-        return events, "[" + cal_name + "] Error desconocido al procesar el calendario"
-    # Procesar eventos
+    if error_msg or cal is None:
+        return events, f"[{cal_name}] {error_msg or 'Error desconocido'}"
+
     try:
         events_count = 0
         for component in cal.walk("VEVENT"):
             summary = str(component.get("summary", "")).strip()
-            dtstart = component.decoded("dtstart")
-            # Extraer la hora si existe
-            if isinstance(dtstart, dt.datetime):
-                time_str = dtstart.astimezone(tz).strftime("%H:%M")
-                sort_key = time_str
-                event_date = dtstart.astimezone(tz).date()
-            else:
-                time_str = "Todo el dia"
-                sort_key = "00:00"
-                event_date = dtstart
-            if start.date() <= event_date < end.date():
+
+            for sort_key, time_str, event_date in expand_occurrences(component, start, end, tz):
                 events.setdefault(event_date, []).append((sort_key, time_str, summary, cal_type))
                 events_count += 1
-        # Retornar exito sin mensaje de error
+
         return events, None
     except Exception as e:
-        return events, "[" + cal_name + "] Error procesando eventos: " + str(e)
+        return events, f"[{cal_name}] Error procesando eventos: {str(e)}"
 
 # ------------------------------------------------------------
 # Clima (Open-Meteo)
@@ -649,12 +755,24 @@ def main():
     today_events = events.get(today, [])
     if today_events:
         today_events.sort(key=lambda x: x[0])
+        now_time = now.strftime("%H:%M")
         for sort_key, time_str, summary, indicator in today_events:
+            # Determinar si el evento ya pasó (comparar horas como strings HH:MM)
+            is_past = False
             if time_str != "Todo el dia":
-                time_display = Colors.BOLD + time_str + Colors.RESET
+                is_past = sort_key < now_time
+                if is_past:
+                    # Evento pasado: grisáceo con checkmark
+                    time_display = Colors.GRAY + time_str + Colors.RESET
+                    print("  " + Colors.GRAY + "✓ Hoy" + Colors.RESET + " " + time_display + " " + indicator + " " + Colors.GRAY + summary + Colors.RESET)
+                else:
+                    # Evento futuro de hoy: formato original
+                    time_display = Colors.BOLD + time_str + Colors.RESET
+                    print("  " + Colors.GREEN + "Hoy" + Colors.RESET + " " + time_display + " " + indicator + " " + summary)
             else:
+                # Eventos de todo el día se muestran siempre como futuros (o neutros)
                 time_display = Colors.GRAY + "Todo el dia" + Colors.RESET
-            print("  " + Colors.GREEN + "Hoy" + Colors.RESET + " " + time_display + " " + indicator + " " + summary)
+                print("  " + Colors.GREEN + "Hoy" + Colors.RESET + " " + time_display + " " + indicator + " " + summary)
     else:
         print("  " + Colors.GRAY + "No hay eventos para hoy." + Colors.RESET)
     # Separador visual
