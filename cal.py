@@ -240,16 +240,24 @@ def expand_occurrences(component, start, end, tz):
     exdates = set()
     if "exdate" in component:
         exdate_prop = component.decoded("exdate")
+        # Convertir a lista si no lo es
         if not isinstance(exdate_prop, list):
             exdate_prop = [exdate_prop]
-        for ex_list in exdate_prop:
-            if not isinstance(ex_list, list):
-                ex_list = [ex_list]
-            for ex in ex_list:
-                if isinstance(ex, dt.datetime):
-                    exdates.add(ex.astimezone(tz).date())
-                else:
-                    exdates.add(ex)
+        for ex_item in exdate_prop:
+            # ex_item puede ser datetime, date, o vDDDLists (iterable)
+            if hasattr(ex_item, '__iter__') and not isinstance(ex_item, (dt.datetime, dt.date, str)):
+                # Es iterable (como vDDDLists), iterar sobre él
+                for ex in ex_item:
+                    if isinstance(ex, dt.datetime):
+                        exdates.add(ex.astimezone(tz).date())
+                    elif isinstance(ex, dt.date):
+                        exdates.add(ex)
+            else:
+                # Es un solo datetime o date
+                if isinstance(ex_item, dt.datetime):
+                    exdates.add(ex_item.astimezone(tz).date())
+                elif isinstance(ex_item, dt.date):
+                    exdates.add(ex_item)
 
     # --- Convertir dtstart a naive (en hora local del usuario) para RRULE ---
     if isinstance(dtstart, dt.datetime):
@@ -664,6 +672,22 @@ def render_calendar(year, month, events, holidays):
     print("\n" + Colors.GRAY + "Leyenda: " + Colors.GREEN + "\u25CB Hoy" + Colors.RESET + "  "
           + Colors.BLUE + "\u2022 Evento" + Colors.RESET + "  " + Colors.RED + "* Feriado" + Colors.RESET)
 
+
+def deduplicate_events(events):
+    """
+    Elimina eventos duplicados (mismo día, hora, título) que aparecen
+    en múltiples calendarios, manteniendo solo el primer indicador encontrado.
+    """
+    deduped = {}
+    for date, event_list in events.items():
+        seen = {}
+        for sort_key, time_str, summary, indicator in event_list:
+            key = (sort_key, time_str, summary)
+            if key not in seen:
+                seen[key] = (sort_key, time_str, summary, indicator)
+        deduped[date] = list(seen.values())
+    return deduped
+
 # ------------------------------------------------------------
 # Main
 # ------------------------------------------------------------
@@ -748,6 +772,8 @@ def main():
             print("\n" + Colors.RED + Colors.BOLD + "\U0001F389 Hoy es feriado!" + Colors.RESET)
         else:
             print("\n" + Colors.GRAY + "Proximo feriado: " + next_holiday.strftime('%d/%m') + " (" + str(days_until) + " dias)" + Colors.RESET)
+    # Deduplicar eventos que aparecen en múltiples calendarios
+    events = deduplicate_events(events)
     render_calendar(year, month, events, holidays)
     # Renderizado de eventos separado (Hoy vs Proximos)
     print("\n" + Colors.BOLD + "Eventos proximos:" + Colors.RESET)
